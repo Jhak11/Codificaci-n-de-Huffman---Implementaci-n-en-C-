@@ -1,0 +1,349 @@
+#include <iostream>
+#include <fstream>
+#include <queue>
+#include <vector>
+#include <cstdint>
+#include <cstring>    
+#include <iomanip>
+
+using namespace std;
+
+struct Nodo {
+    unsigned char simbolo;
+    uint64_t frecuencia;
+    Nodo* izquierda;
+    Nodo* derecha;
+    Nodo(unsigned char s, uint64_t f) : simbolo(s), frecuencia(f), izquierda(nullptr), derecha(nullptr) {}
+    Nodo(Nodo* izq, Nodo* der) : simbolo(0), frecuencia(izq->frecuencia + der->frecuencia), izquierda(izq), derecha(der) {}
+    bool esHoja() const { return izquierda == nullptr && derecha == nullptr; }
+};
+
+struct Comparar {
+    bool operator()(const Nodo* a, const Nodo* b) const {
+        if (a->frecuencia != b->frecuencia)
+            return a->frecuencia > b->frecuencia;
+        // Si ambos son hojas, ordenar por símbolo
+        if (a->esHoja() && b->esHoja())
+            return a->simbolo > b->simbolo;
+        // Si solo uno es hoja, la hoja tiene prioridad (menor)
+        if (a->esHoja() != b->esHoja())
+            return b->esHoja();
+        // Ambos son internos: usar dirección de memoria para orden total
+        return a > b;
+    }
+};
+
+Nodo* construirArbol(const vector<uint64_t>& tablaFrecuencia) {
+    priority_queue<Nodo*, vector<Nodo*>, Comparar> cola;
+    for (int i = 0; i < 256; ++i) {
+        if (tablaFrecuencia[i] > 0) {
+            cola.push(new Nodo((unsigned char)i, tablaFrecuencia[i]));
+        }
+    }
+    if (cola.empty()) return nullptr;
+    while (cola.size() > 1) {
+        Nodo* a = cola.top(); cola.pop();
+        Nodo* b = cola.top(); cola.pop();
+        cola.push(new Nodo(a, b));
+    }
+    return cola.top();
+}
+
+void generarCodigos(Nodo* nodo, const string& prefijo, vector<string>& codigos) {
+    if (!nodo) return;
+    if (nodo->esHoja()) {
+        codigos[nodo->simbolo] = prefijo.empty() ? "0" : prefijo;
+        return;
+    }
+    generarCodigos(nodo->izquierda, prefijo + '0', codigos);
+    generarCodigos(nodo->derecha, prefijo + '1', codigos);
+}
+
+void liberarArbol(Nodo* nodo) {
+    if (!nodo) return;
+    liberarArbol(nodo->izquierda);
+    liberarArbol(nodo->derecha);
+    delete nodo;
+}
+
+string obtenerExtension(const string& nombre) {
+    size_t pos = nombre.rfind('.');
+    if (pos == string::npos) return "";
+    return nombre.substr(pos);
+}
+
+// ---------- COMPRESION ----------
+void comprimirArchivo(const string& rutaEntrada, const string& rutaSalida) {
+    ifstream entrada(rutaEntrada, ios::binary);
+    if (!entrada) {
+        cerr << "Error: no se pudo abrir el archivo de entrada: " << rutaEntrada << "\n";
+        return;
+    }
+
+    entrada.seekg(0, ios::end);
+    streamoff tam = entrada.tellg();
+    if (tam < 0) {
+        cerr << "Error: archivo vacío o posición inválida.\n";
+        entrada.close();
+        return;
+    }
+
+    vector<unsigned char> datos;
+    if (tam == 0) {
+        // Archivo vacío: manejar como caso especial
+        entrada.close();
+        ofstream salida(rutaSalida, ios::binary);
+        if (!salida) {
+            cerr << "Error: no se pudo crear el archivo de salida: " << rutaSalida << "\n";
+            return;
+        }
+        salida.write("HUF1", 4);
+        uint64_t cero = 0;
+        salida.write(reinterpret_cast<const char*>(&cero), sizeof(uint64_t)); // tamanoOriginal
+        salida.write(reinterpret_cast<const char*>(&cero), sizeof(uint64_t)); // totalBits
+        uint32_t nulo = 0;
+        salida.write(reinterpret_cast<const char*>(&nulo), sizeof(uint32_t)); // cantidadUnicos
+        salida.close();
+        cout << "Compresión completada correctamente.\n";
+        cout << "Tamaño original: 0 bytes\n";
+        cout << "Tamaño comprimido (con header): " << salida.tellp() << " bytes\n";
+        return;
+    }
+
+    if (static_cast<uint64_t>(tam) > SIZE_MAX) {
+        cerr << "Error: archivo demasiado grande.\n";
+        entrada.close();
+        return;
+    }
+
+    datos.resize(static_cast<size_t>(tam));
+    entrada.seekg(0, ios::beg);
+    entrada.read(reinterpret_cast<char*>(datos.data()), tam);
+    entrada.close();
+
+    vector<uint64_t> frecuencia(256, 0);
+    for (unsigned char b : datos) frecuencia[b]++;
+
+    uint64_t tamanoOriginal = static_cast<uint64_t>(tam);
+    Nodo* raiz = construirArbol(frecuencia);
+    if (!raiz) {
+        cerr << "Error interno: no se pudo construir el árbol.\n";
+        return;
+    }
+
+    vector<string> codigos(256);
+    generarCodigos(raiz, "", codigos);
+
+    ofstream salida(rutaSalida, ios::binary);
+    if (!salida) {
+        cerr << "Error: no se pudo crear el archivo de salida: " << rutaSalida << "\n";
+        liberarArbol(raiz);
+        return;
+    }
+
+    // Escribir header
+    salida.write("HUF1", 4);
+    salida.write(reinterpret_cast<const char*>(&tamanoOriginal), sizeof(uint64_t));
+
+    uint64_t totalBits = 0;
+    streampos posTotalBits = salida.tellp();
+    salida.write(reinterpret_cast<const char*>(&totalBits), sizeof(uint64_t));
+
+    uint32_t cantidadUnicos = 0;
+    for (int i = 0; i < 256; ++i) if (frecuencia[i] > 0) cantidadUnicos++;
+    salida.write(reinterpret_cast<const char*>(&cantidadUnicos), sizeof(uint32_t));
+
+    for (int i = 0; i < 256; ++i) {
+        if (frecuencia[i] > 0) {
+            unsigned char simbolo = (unsigned char)i;
+            salida.write(reinterpret_cast<const char*>(&simbolo), 1);
+            salida.write(reinterpret_cast<const char*>(&frecuencia[i]), sizeof(uint64_t));
+        }
+    }
+
+    // Escribir bits
+    unsigned char buffer = 0;
+    int bitsEnBuffer = 0;
+
+    auto escribirBit = [&](int bit) {
+        buffer = (unsigned char)((buffer << 1) | (bit & 1));
+        bitsEnBuffer++;
+        if (bitsEnBuffer == 8) {
+            salida.put(static_cast<char>(buffer));
+            buffer = 0;
+            bitsEnBuffer = 0;
+        }
+        totalBits++;
+    };
+
+    for (unsigned char b : datos) {
+        const string& codigo = codigos[b];
+        for (char c : codigo) {
+            escribirBit(c == '1' ? 1 : 0);
+        }
+    }
+
+    if (bitsEnBuffer > 0) {
+        buffer <<= (8 - bitsEnBuffer);
+        salida.put(static_cast<char>(buffer));
+    }
+
+    // Actualizar totalBits en header
+    streampos posFinal = salida.tellp();
+    salida.seekp(posTotalBits);
+    salida.write(reinterpret_cast<const char*>(&totalBits), sizeof(uint64_t));
+    salida.seekp(posFinal);
+    salida.close();
+
+    liberarArbol(raiz);
+
+    uint64_t tamComprimido = static_cast<uint64_t>(posFinal);
+    cout << "Compresión completada correctamente.\n";
+    cout << "Tamaño original: " << tamanoOriginal << " bytes\n";
+    cout << "Tamaño comprimido (con header): " << tamComprimido << " bytes\n";
+    if (tamanoOriginal > 0) {
+        double ahorro = 100.0 * (1.0 - double(tamComprimido) / double(tamanoOriginal));
+        cout << fixed << setprecision(2);
+        cout << "Ahorro estimado: " << ahorro << " %\n";
+    }
+}
+
+// ---------- DESCOMPRESION ----------
+void descomprimirArchivo(const string& rutaEntrada, const string& rutaSalida) {
+    ifstream entrada(rutaEntrada, ios::binary);
+    if (!entrada) {
+        cerr << "Error: no se pudo abrir el archivo de entrada: " << rutaEntrada << "\n";
+        return;
+    }
+
+    char magic[4];
+    entrada.read(magic, 4);
+    if (entrada.gcount() != 4 || strncmp(magic, "HUF1", 4) != 0) {
+        cerr << "Error: formato no reconocido (magic incorrecto).\n";
+        return;
+    }
+
+    uint64_t tamanoOriginal = 0;
+    uint64_t totalBits = 0;
+    uint32_t cantidadUnicos = 0;
+
+    entrada.read(reinterpret_cast<char*>(&tamanoOriginal), sizeof(uint64_t));
+    entrada.read(reinterpret_cast<char*>(&totalBits), sizeof(uint64_t));
+    entrada.read(reinterpret_cast<char*>(&cantidadUnicos), sizeof(uint32_t));
+
+    if (!entrada) {
+        cerr << "Error leyendo header.\n";
+        return;
+    }
+
+    // Caso especial: archivo vacío
+    if (tamanoOriginal == 0) {
+        ofstream salida(rutaSalida, ios::binary);
+        if (!salida) {
+            cerr << "Error: no se pudo crear el archivo de salida: " << rutaSalida << "\n";
+            return;
+        }
+        salida.close();
+        cout << "Descompresión finalizada. Archivo restaurado en: " << rutaSalida << "\n";
+        return;
+    }
+
+    vector<uint64_t> frecuencia(256, 0);
+    for (uint32_t i = 0; i < cantidadUnicos; ++i) {
+        unsigned char simbolo;
+        uint64_t freq;
+        entrada.read(reinterpret_cast<char*>(&simbolo), 1);
+        entrada.read(reinterpret_cast<char*>(&freq), sizeof(uint64_t));
+        if (!entrada) {
+            cerr << "Error leyendo tabla de frecuencias.\n";
+            return;
+        }
+        frecuencia[simbolo] = freq;
+    }
+
+    Nodo* raiz = construirArbol(frecuencia);
+    if (!raiz) {
+        cerr << "Error: no se pudo reconstruir el árbol.\n";
+        return;
+    }
+
+    ofstream salida(rutaSalida, ios::binary);
+    if (!salida) {
+        cerr << "Error: no se pudo crear el archivo de salida: " << rutaSalida << "\n";
+        liberarArbol(raiz);
+        return;
+    }
+
+    Nodo* actual = raiz;
+    uint64_t bitsLeidos = 0;
+    char byteLeido;
+
+    while (bitsLeidos < totalBits && entrada.get(byteLeido)) {
+        unsigned char b = static_cast<unsigned char>(byteLeido);
+        for (int i = 7; i >= 0 && bitsLeidos < totalBits; --i) {
+            int bit = (b >> i) & 1;
+
+            // Verificar que actual no sea nulo ANTES de acceder
+            if (!actual) {
+                cerr << "Error: árbol corrupto (nodo nulo inesperado).\n";
+                goto cleanup;
+            }
+
+            actual = bit ? actual->derecha : actual->izquierda;
+
+            if (!actual) {
+                cerr << "Error: navegación fuera del árbol.\n";
+                goto cleanup;
+            }
+
+            if (actual->esHoja()) {
+                salida.put(static_cast<char>(actual->simbolo));
+                actual = raiz;
+                if (static_cast<uint64_t>(salida.tellp()) == tamanoOriginal) {
+                    break;
+                }
+            }
+            bitsLeidos++;
+        }
+    }
+
+    salida.close();
+    liberarArbol(raiz);
+    cout << "Descompresión finalizada. Archivo restaurado en: " << rutaSalida << "\n";
+    return;
+
+cleanup:
+    salida.close();
+    liberarArbol(raiz);
+    remove(rutaSalida.c_str()); // eliminar archivo parcialmente escrito
+    return;
+}
+
+int main(int argc, char* argv[]) {
+    cout << "=== COMPRESOR/DESCOMPRESOR HUFFMAN ===\n";
+    if (argc != 3) {
+        cout << "Uso:\n  " << argv[0] << " archivo_entrada archivo_salida\n";
+        cout << "Ejemplo (comprimir):   " << argv[0] << " libro.txt libro.huff\n";
+        cout << "Ejemplo (descomprimir): " << argv[0] << " libro.huff libro_rest.txt\n";
+        return 0;
+    }
+
+    string entrada = argv[1];
+    string salida = argv[2];
+
+    string ext_salida = obtenerExtension(salida);
+    string ext_entrada = obtenerExtension(entrada);
+
+    if (ext_salida == ".huff") {
+        cout << "Modo: COMPRESIÓN\n";
+        comprimirArchivo(entrada, salida);
+    } else if (ext_entrada == ".huff") {
+        cout << "Modo: DESCOMPRESIÓN\n";
+        descomprimirArchivo(entrada, salida);
+    } else {
+        cout << "Error: para comprimir indique extensión .huff en el archivo de salida\n";
+        cout << "       para descomprimir indique un archivo .huff como entrada\n";
+    }
+
+    return 0;
+}
